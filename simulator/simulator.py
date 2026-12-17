@@ -1,6 +1,9 @@
+from functools import lru_cache
+
 import numpy as np
 from .model.edl import edl_current
-from .solver import solver
+from .model.outer_sphere import F_CONST, OuterSphere
+from .solver import solver, _DiffusionSolver, _backsolve
 from .assembly import (
     concentration_matrix,
     coefficient_matrix,
@@ -11,6 +14,16 @@ from .assembly import (
 )
 
 def faraday_sim(model, grid, dt):
+    # 仅对内置模型使用 BV 专用公式，保留子类自定义边界条件。
+    if type(model) is OuterSphere and len(grid) >= 4:
+        grid = np.asarray(grid, dtype=np.float64)
+        diffusion = _cached_diffusion(grid.tobytes(), dt, model.D_ox, model.D_red)
+        if diffusion.factors is not None:
+            return _outer_sphere_faraday(model, grid, dt, diffusion)
+    return _generic_faraday(model, grid, dt)
+
+
+def _generic_faraday(model, grid, dt):
     time_array = np.arange(len(model.waveform)) * dt
     faraday_current = np.zeros(len(model.waveform))
     
@@ -52,3 +65,69 @@ def current_sim(model, grid, dt):
     time_array, faraday_current = faraday_sim(model, grid, dt)
     edl_current = edl_sim(model, dt)
     return time_array, faraday_current + edl_current
+
+
+@lru_cache(maxsize=1)
+def _cached_diffusion(grid_bytes, dt, D_ox, D_red):
+    # 网格按节点值缓存，原位修改网格时也会重新分解。
+    grid = np.frombuffer(grid_bytes, dtype=np.float64)
+    return diffusion_solver(grid, dt, D_ox, D_red)
+
+
+def diffusion_solver(grid, dt, D_ox, D_red):
+    """为固定网格、时间步和扩散系数预分解内部扩散矩阵。"""
+    if len(grid) < 4:
+        return None
+    diffusion_matrix = np.diag([D_ox, D_red])
+    coefficient, surface_coefficient = coefficient_matrix(diffusion_matrix, grid, dt)
+    big_matrix = big_matrix_init(coefficient, surface_coefficient)
+    return _DiffusionSolver(big_matrix)
+
+
+def outer_sphere_sim(model, grid, dt, diffusion):
+    """使用与当前网格、dt 和扩散系数匹配的预分解计算总电流。"""
+    if diffusion is None or diffusion.factors is None or type(model) is not OuterSphere:
+        return current_sim(model, grid, dt)
+    time_array, faraday_current = _outer_sphere_faraday(model, grid, dt, diffusion)
+    return time_array, faraday_current + edl_sim(model, dt)
+
+
+def _outer_sphere_faraday(model, grid, dt, diffusion):
+    time_array = np.arange(len(model.waveform)) * dt
+    faraday_current = np.zeros(len(time_array))
+    k_red, k_ox = model.rate_constants(np.asarray(model.waveform))
+
+    # 反演时只复用扩散矩阵的分解，每条曲线都从本体浓度开始。
+    surface_ox, surface_red = model.c_ox, model.c_red
+    c_ox = np.full(len(grid) - 1, model.c_ox, dtype=float)
+    c_red = np.full(len(grid) - 1, model.c_red, dtype=float)
+
+    factor_ox, factor_red = diffusion.factors
+    coupling_ox, coupling_red = diffusion.coupling
+    response_ox, response_red = diffusion.response
+    a_ox, a_red = diffusion.matrix[2, :2] - diffusion.correction
+    dx0 = grid[1] - grid[0]
+    scale = 2 * dt / dx0
+
+    for t in range(1, len(time_array)):
+        # 消去节点 1 到 N 的浓度，得到表面方程右端项。
+        c_ox = _backsolve(factor_ox, c_ox)
+        c_red = _backsolve(factor_red, c_red)
+        rhs_ox = surface_ox - coupling_ox * c_ox[0]
+        rhs_red = surface_red - coupling_red * c_red[0]
+
+        # (a_ox + r) * surface_ox - s * surface_red = rhs_ox
+        # -r * surface_ox + (a_red + s) * surface_red = rhs_red
+        r = scale * k_red[t]
+        s = scale * k_ox[t]
+        det = a_ox * a_red + a_ox * s + a_red * r
+        surface_ox = ((a_red + s) * rhs_ox + s * rhs_red) / det
+        surface_red = (r * rhs_ox + (a_ox + r) * rhs_red) / det
+
+        # 回代求各节点浓度，再由表面净还原通量计算法拉第电流。
+        c_ox -= response_ox * surface_ox
+        c_red -= response_red * surface_red
+        reaction_flux = k_red[t] * surface_ox - k_ox[t] * surface_red
+        faraday_current[t] = -model.n * F_CONST * reaction_flux
+
+    return time_array, faraday_current
