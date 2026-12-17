@@ -75,7 +75,6 @@ def _cached_diffusion(grid_bytes, dt, D_ox, D_red):
 
 
 def diffusion_solver(grid, dt, D_ox, D_red):
-    """为固定网格、时间步和扩散系数预分解内部扩散矩阵。"""
     if len(grid) < 4:
         return None
     diffusion_matrix = np.diag([D_ox, D_red])
@@ -85,7 +84,6 @@ def diffusion_solver(grid, dt, D_ox, D_red):
 
 
 def outer_sphere_sim(model, grid, dt, diffusion):
-    """使用与当前网格、dt 和扩散系数匹配的预分解计算总电流。"""
     if diffusion is None or diffusion.factors is None or type(model) is not OuterSphere:
         return current_sim(model, grid, dt)
     time_array, faraday_current = _outer_sphere_faraday(model, grid, dt, diffusion)
@@ -109,25 +107,25 @@ def _outer_sphere_faraday(model, grid, dt, diffusion):
     dx0 = grid[1] - grid[0]
     scale = 2 * dt / dx0
 
-    for t in range(1, len(time_array)):
+    for step in range(1, len(time_array)):
         # 消去节点 1 到 N 的浓度，得到表面方程右端项。
         c_ox = _backsolve(factor_ox, c_ox)
         c_red = _backsolve(factor_red, c_red)
         rhs_ox = surface_ox - coupling_ox * c_ox[0]
         rhs_red = surface_red - coupling_red * c_red[0]
 
-        # (a_ox + r) * surface_ox - s * surface_red = rhs_ox
-        # -r * surface_ox + (a_red + s) * surface_red = rhs_red
-        r = scale * k_red[t]
-        s = scale * k_ox[t]
-        det = a_ox * a_red + a_ox * s + a_red * r
-        surface_ox = ((a_red + s) * rhs_ox + s * rhs_red) / det
-        surface_red = (r * rhs_ox + (a_ox + r) * rhs_red) / det
+        # (a_ox + reduction) * surface_ox - oxidation * surface_red = rhs_ox
+        # -reduction * surface_ox + (a_red + oxidation) * surface_red = rhs_red
+        reduction = scale * k_red[step]
+        oxidation = scale * k_ox[step]
+        det = a_ox * a_red + a_ox * oxidation + a_red * reduction
+        surface_ox = ((a_red + oxidation) * rhs_ox + oxidation * rhs_red) / det
+        surface_red = (reduction * rhs_ox + (a_ox + reduction) * rhs_red) / det
 
         # 回代求各节点浓度，再由表面净还原通量计算法拉第电流。
         c_ox -= response_ox * surface_ox
         c_red -= response_red * surface_red
-        reaction_flux = k_red[t] * surface_ox - k_ox[t] * surface_red
-        faraday_current[t] = -model.n * F_CONST * reaction_flux
+        reaction_flux = k_red[step] * surface_ox - k_ox[step] * surface_red
+        faraday_current[step] = -model.n * F_CONST * reaction_flux
 
     return time_array, faraday_current
